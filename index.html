@@ -120,7 +120,7 @@ label{display:inline-flex;gap:6px;align-items:center;margin-right:14px;min-heigh
     <h2>Takes</h2>
     <p id="saveHint" style="color:var(--dim);margin-top:0"></p>
     <div id="takeList"></div>
-    <div class="row"><button id="takesClose" class="pri">Back to prompter</button><button id="takesEdit">Edit script</button></div>
+    <div class="row"><button id="takesClose" class="pri">Keep, new take</button><button id="takesEdit">Edit script</button></div>
   </div>
 </section>
 
@@ -264,7 +264,6 @@ async function openCam(){
   if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){status('Camera not available on this page. Open it from https or Chrome.');return false}
   const portrait=$('shape').value==='portrait';
   const v={facingMode:$('camSel').value,width:{ideal:portrait?1080:1920},height:{ideal:portrait?1920:1080},frameRate:{ideal:30}};
-  if(isIOS){v.aspectRatio=portrait?9/16:16/9}
   try{stream=await navigator.mediaDevices.getUserMedia({video:v,audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}})}
   catch(e){status('Camera or mic blocked: '+e.name+'. Allow it in the browser and try again.');return false}
   $('cam').srcObject=stream;$('cam').classList.remove('hide');$('pr').classList.add('withcam');
@@ -273,9 +272,27 @@ async function openCam(){
 }
 function pickMime(){const c=['video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'];
   for(const m of c){try{if(window.MediaRecorder&&MediaRecorder.isTypeSupported(m))return m}catch(e){}}return ''}
+let cv=null,cx=null,drawing=false;
+function drawLoop(){
+  if(!drawing)return;const v=$('cam');
+  const vw=v.videoWidth,vh=v.videoHeight;
+  if(vw&&vh){const W=cv.width,H=cv.height;const s=Math.max(W/vw,H/vh);const dw=vw*s,dh=vh*s;cx.drawImage(v,(W-dw)/2,(H-dh)/2,dw,dh)}
+  if(v.requestVideoFrameCallback)v.requestVideoFrameCallback(drawLoop);else requestAnimationFrame(drawLoop);
+}
+function recStream(){
+  // Draw the camera into a canvas of the chosen shape, so the take is always 9:16 or 16:9 whatever the phone reports.
+  const portrait=$('shape').value==='portrait';
+  cv=document.createElement('canvas');cv.width=portrait?1080:1920;cv.height=portrait?1920:1080;
+  cx=cv.getContext('2d');cx.fillStyle='#000';cx.fillRect(0,0,cv.width,cv.height);
+  if(!cv.captureStream)return stream;
+  drawing=true;drawLoop();
+  const out=cv.captureStream(30);stream.getAudioTracks().forEach(t=>out.addTrack(t));
+  return out;
+}
 function startRec(){
   if(!stream)return;mime=pickMime();chunks=[];
-  try{mr=new MediaRecorder(stream,mime?{mimeType:mime,videoBitsPerSecond:8000000}:undefined)}catch(e){try{mr=new MediaRecorder(stream)}catch(e2){status('Recording not supported here.');return}}
+  const rs=recStream();
+  try{mr=new MediaRecorder(rs,mime?{mimeType:mime,videoBitsPerSecond:8000000}:undefined)}catch(e){try{mr=new MediaRecorder(rs)}catch(e2){status('Recording not supported here.');return}}
   mr.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data)};
   mr.onstop=()=>{const type=mr.mimeType||mime||'video/mp4';const blob=new Blob(chunks,{type});
     const ext=/mp4/.test(type)?'mp4':'webm';const n=takes.length+1;
@@ -284,12 +301,12 @@ function startRec(){
     takes.push({blob,name,secs:Math.round((Date.now()-recStart)/1000)});showTakes()};
   mr.start(1000);recStart=Date.now();$('status').classList.add('recing');
 }
-function stopRec(){if(mr&&mr.state!=='inactive'){mr.stop()}$('status').classList.remove('recing')}
+function stopRec(){if(mr&&mr.state!=='inactive'){mr.stop()}drawing=false;$('status').classList.remove('recing')}
 function closeCam(){if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}$('cam').classList.add('hide');$('pr').classList.remove('withcam')}
 
 function showTakes(){
   $('takes').classList.remove('hide');const L=$('takeList');L.innerHTML='';
-  $('saveHint').textContent=isIOS?'Tap Save, then "Save Video" for Photos, or "Save to Files" and pick Google Drive.':'Save puts the take in your Downloads folder.';
+  $('saveHint').textContent=isIOS?'Tap Save, then "Save Video" for Photos, or "Save to Files" and pick Google Drive. Unsaved takes are lost when you close the page.':'Save puts the take in your Downloads folder. Unsaved takes are lost when you close the page.';
   takes.slice().reverse().forEach(t=>{
     const box=document.createElement('div');box.className='take';
     const h=document.createElement('div');h.textContent=`${t.name} (${t.secs} s, ${(t.blob.size/1048576).toFixed(1)} MB)`;
@@ -301,10 +318,17 @@ function showTakes(){
       if(navigator.canShare&&navigator.canShare({files:[file]})&&isIOS){try{await navigator.share({files:[file]});sv.textContent='Saved';return}catch(e){if(e.name==='AbortError')return}}
       const a=document.createElement('a');a.href=v.src;a.download=t.name;document.body.append(a);a.click();a.remove();sv.textContent='Saved';
     };
-    r.append(sv);box.append(h,v,r);L.append(box)});
+    const del=document.createElement('button');del.textContent='Delete';
+    del.onclick=()=>{URL.revokeObjectURL(v.src);takes.splice(takes.indexOf(t),1);takes.length?showTakes():closeTakes()};
+    r.append(sv,del);
+    if(t===takes[takes.length-1]){const again=document.createElement('button');again.className='rec';again.textContent='Delete and go again';
+      again.onclick=()=>{URL.revokeObjectURL(v.src);takes.splice(takes.indexOf(t),1);closeTakes();restart();go()};r.prepend(again)}
+    box.append(h,v,r);L.append(box)});
 }
-$('takesClose').onclick=()=>{$('takes').classList.add('hide')};
-$('takesEdit').onclick=()=>{$('takes').classList.add('hide');exit()};
+function closeTakes(){$('takes').classList.add('hide');$('takes').querySelectorAll('video').forEach(x=>x.pause())}
+function restart(){pos=0;paint();$('scroller').scrollTop=0;if(mode()!==curMode){curMode=mode();$('spdWrap').classList.toggle('hide',curMode!=='auto')}}
+$('takesClose').onclick=()=>{closeTakes();restart()};
+$('takesEdit').onclick=()=>{closeTakes();exit()};
 
 /* ---------- run ---------- */
 let wakeLock=null;
